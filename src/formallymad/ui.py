@@ -27,13 +27,14 @@ class FormallyMADUI:
         with self.console.status(f"[grey62]{message}[/grey62]", spinner="dots"): yield
 
 
-    def show_proposals(self, proposals: Iterable[tuple[str, str, str]]) -> None:
+    def show_proposals(self, proposals: Iterable[tuple[str, str, str, int]]) -> None:
         table = Table(title="Worker Proposals", expand=True)
         table.add_column("Agent", style="cyan", no_wrap=True)
         table.add_column("Recommendation", style="magenta")
+        table.add_column("Confidence", style="yellow", no_wrap=True)
         table.add_column("Motivation", style="white")
-        for agent_id, recommendation, motivation in proposals:
-            table.add_row(agent_id, recommendation or "-", motivation or "-")
+        for agent_id, recommendation, motivation, confidence in proposals:
+            table.add_row(agent_id, recommendation or "-", str(confidence), motivation or "-")
         self.console.print(table)
 
 
@@ -59,6 +60,7 @@ class FormallyMADUI:
         self.console.print(Panel.fit(f"[white]{label}:[/] [{color}]{value}[/]"))
 
 
-    def show_assistant(self, recommendation: str, motivation: str) -> None:
-        content = f"[bold]Recommendation:[/bold] {recommendation}\n\n[bold]Motivation:[/bold] {motivation}"
+    def show_assistant(self, recommendation: str, motivation: str, confidence: int | None = None) -> None:
+        confidence_line = f"\n\n[bold]Confidence:[/bold] {confidence}" if confidence is not None else ""
+        content = f"[bold]Recommendation:[/bold] {recommendation}{confidence_line}\n\n[bold]Motivation:[/bold] {motivation}"
         self.console.print(Panel(content, title="Oracle", border_style="yellow"))

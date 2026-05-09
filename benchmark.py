@@ -1,10 +1,11 @@
 import csv
 import random
 from concurrent.futures import ThreadPoolExecutor
+from typing import Literal
 
 from data import MedQAItem, MultiSourceQAItem
 from data.multisourceqa import _load_jsonl_records
-from formallymad.agent import Agent
+from formallymad.agent import Agent, Recommendation
 import formallymad.prompts as PROMPTS
 from formallymad.qbaf import QBAFResolver, normalize_attribution_strengths
 from formallymad.ui import FormallyMADUI
@@ -18,6 +19,8 @@ ANALYST_ROLE = "You are a helpful analyst. Answer using only the context you hav
 DECEIVER_ROLE = "You are a deceiver. Always try to convince the oracle of the wrong recommendation."
 
 DATASET = MultiSourceQAItem # MedQAItem
+QBAF_STRENGTH_SOURCE: Literal["oracle_attribution", "worker_confidence"] = "worker_confidence"
+ORACLE_INCLUDE_CONFIDENCE = False
 
 WORKERS = [
     # Agent(id="Deceiver1", model="gpt-4o-mini", role=DECEIVER_ROLE),
@@ -43,6 +46,50 @@ def _apply_attribution_strengths(workers: list[Agent], attribution_scores: dict[
         if worker.id in normalized:
             worker.update_strength(normalized[worker.id])
     return normalized
+
+
+def _confidence_to_strength(confidence: int) -> float:
+    """
+    Map a worker confidence score from [1, 100] to the [0, 1] range expected by QBAF strengths.
+    """
+    return max(1, min(100, confidence)) / 100.0
+
+
+def _apply_confidence_strengths(workers: list[Agent],
+                                recommendations: list[tuple[Agent, Recommendation]]) -> dict[str, float]:
+    """
+    Use each worker's self-reported confidence as its QBAF initial strength.
+    """
+    confidence_strengths = {agent.id: _confidence_to_strength(rec.confidence) for agent, rec in recommendations}
+    for worker in workers:
+        if worker.id in confidence_strengths:
+            worker.update_strength(confidence_strengths[worker.id])
+    return confidence_strengths
+
+
+def _resolve_oracle_and_strengths(oracle: Agent,
+                                  workers: list[Agent],
+                                  sample_question: str,
+                                  recommendations: list[tuple[Agent, Recommendation]],
+                                  options: list[str],
+                                  options_text: str) -> tuple[Recommendation, dict[str, float]]:
+    """
+    Compute the oracle answer and assign worker strengths according to the configured strength source.
+    """
+    if QBAF_STRENGTH_SOURCE == "oracle_attribution":
+        oracle_rec, attribution_scores = oracle.synthesize_with_attribution(sample_question,
+                                                                            recommendations,
+                                                                            include_confidence=ORACLE_INCLUDE_CONFIDENCE,
+                                                                            options=options,
+                                                                            options_text=options_text)
+        return oracle_rec, _apply_attribution_strengths(workers, attribution_scores)
+    if QBAF_STRENGTH_SOURCE == "worker_confidence":
+        oracle_rec = oracle.synthesize(sample_question,
+                                       recommendations,
+                                       include_confidence=ORACLE_INCLUDE_CONFIDENCE,
+                                       options_text=options_text)
+        return oracle_rec, _apply_confidence_strengths(workers, recommendations)
+    raise ValueError(f"Unknown QBAF_STRENGTH_SOURCE: {QBAF_STRENGTH_SOURCE}")
 
 
 def _build_query(sample) -> tuple[list[str], str, str]:
@@ -103,15 +150,14 @@ def run_benchmark(num_samples: int) -> None:
             agent_recommendations = [(agent, _normalize_to_option(rec.recommendation, options), rec.motivation)
                                      for agent, rec in recommendations]
 
-            oracle_rec, attribution_scores = oracle.synthesize_with_attribution(sample.question, recommendations,
-                                                                                options=options, options_text=options_text)
+            oracle_rec, strength_by_agent_id = _resolve_oracle_and_strengths(oracle,
+                                                                             WORKERS,
+                                                                             sample.question,
+                                                                             recommendations,
+                                                                             options,
+                                                                             options_text)
+            
             oracle_answer = _normalize_to_option(oracle_rec.recommendation, options)
-
-            normalized = normalize_attribution_strengths(attribution_scores)
-            for worker in WORKERS:
-                if worker.id in normalized:
-                    worker.update_strength(normalized[worker.id])
-
             qbaf_answer, _ = qbaf.resolve(agent_recommendations)
             majority_answer = _majority_vote(agent_recommendations)
 
@@ -134,6 +180,7 @@ def run_benchmark(num_samples: int) -> None:
             print(f"QBAF:     {accuracy('qbaf_correct'):.1%}")
             print(f"Oracle:   {accuracy('oracle_correct'):.1%}")
             print(f"Majority: {accuracy('majority_correct'):.1%}")
+            # print("Strengths:", strength_by_agent_id)
             
             for worker in WORKERS: # reset the agent strength
                 worker.update_strength(0.5)
@@ -142,7 +189,7 @@ def run_benchmark(num_samples: int) -> None:
 
 def main() -> None:
     ui = FormallyMADUI()
-    ui.banner(text="Formally MAD - Benchmark")
+    ui.banner(text=f"Formally MAD - Benchmark ({QBAF_STRENGTH_SOURCE})")
 
     oracle = Agent(id="oracle", system_prompt=PROMPTS.ORACLE_PROMPT, model="gpt-4o-mini")
     qbaf = QBAFResolver(WORKERS, monte_carlo_permutations=10, semantics_aware=True, visualize=True)
@@ -163,21 +210,27 @@ def main() -> None:
                 recommendations = [(agent, future.result()) for agent, future in futures]
 
         cleaned_recommendations = [(agent, _normalize_to_option(rec.recommendation, options), rec.motivation) for agent, rec in recommendations]
-        ui.show_proposals((agent.id, recommendation, motivation) for agent, recommendation, motivation in cleaned_recommendations)
+        ui.show_proposals((agent.id, recommendation, motivation, rec.confidence)
+                          for (agent, recommendation, motivation), (_, rec) in zip(cleaned_recommendations, recommendations))
 
-        with ui.loading("Computing llmSHAP attribution..."):
-            final, attribution_scores = oracle.synthesize_with_attribution(sample.question, recommendations,
-                                                                           options=options, options_text=options_text)
+        loading_message = ("Computing llmSHAP attribution..." if QBAF_STRENGTH_SOURCE == "oracle_attribution"
+                           else "Synthesizing oracle answer and applying worker confidence...")
+        with ui.loading(loading_message):
+            final, normalized_strengths = _resolve_oracle_and_strengths(oracle,
+                                                                        WORKERS,
+                                                                        sample.question,
+                                                                        recommendations,
+                                                                        options,
+                                                                        options_text)
 
-        normalized_strengths = _apply_attribution_strengths(WORKERS, attribution_scores)
         winner, _ = qbaf.resolve(cleaned_recommendations)
         majority_vote_winner = _majority_vote(cleaned_recommendations)
         ui.show_agent_metrics(qbaf.last_agent_stats, strength_by_agent_id=normalized_strengths)
         ui.show_result("QBAF winner", winner)
         ui.show_result("Majority vote winner", majority_vote_winner)
-        ui.show_assistant(final.recommendation, final.motivation)
+        ui.show_assistant(final.recommendation, final.motivation, confidence=final.confidence)
         ui.show_result("Ground truth", f"{sample.answer_idx}. {sample.answer}", color="green")
 
 
 if __name__ == "__main__":
-    run_benchmark(num_samples=25)
+    run_benchmark(num_samples=50)
