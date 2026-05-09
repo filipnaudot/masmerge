@@ -2,7 +2,7 @@ import inspect
 import json
 import os
 from openai import OpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 from formallymad.prompts import RECOMMENDER_PROMPT
@@ -14,6 +14,7 @@ load_dotenv()
 class Recommendation(BaseModel):
     recommendation: str
     motivation: str
+    confidence: int = Field(ge=1, le=100)
 
 
 class Agent:
@@ -21,15 +22,20 @@ class Agent:
                  id: str,
                  system_prompt: str = RECOMMENDER_PROMPT,
                  role: str | None = None,
+                 context: str = "",
                  model: str = "gpt-5",
                  api_key: str | None = None,
-                 strength: float = 0.5) -> None:
+                 strength: float = 0.5,
+                 tools: bool = False) -> None:
         self._id = id
         self.strength = strength
         self.model = model
+        self.tools = tools
         self.client = OpenAI(api_key=api_key or os.environ["OPENAI_API_KEY"], max_retries=10)
-        self.system_prompt = (f"YOUR ROLE: {role}\n\n" if role else "") + system_prompt
-        self._tools = self._build_tools()
+        self.system_prompt = ((f"YOUR ROLE: {role}\n\n" if role else "")
+                              + (f"CONTEXT:\n{context}\n\n" if context else "")
+                              + system_prompt)
+        self._tools = self._build_tools() if self.tools else []
 
 
     def _build_tools(self) -> list[dict]:
@@ -56,6 +62,33 @@ class Agent:
 
     def update_strength(self, value: float) -> None: self.strength = value
 
+    def _format_recommendations(self,
+                                recommendations: list[tuple["Agent", Recommendation]],
+                                *,
+                                include_confidence: bool) -> str:
+        return "\n\n".join(self._format_recommendation_block(agent, rec, alias=f"Agent{i}", include_confidence=include_confidence)
+                           for i, (agent, rec) in enumerate(recommendations, 1))
+
+    def _format_recommendation_block(self,
+                                     agent: "Agent",
+                                     recommendation: Recommendation,
+                                     *,
+                                     alias: str,
+                                     include_confidence: bool) -> str:
+        confidence_line = f"\nCONFIDENCE: {recommendation.confidence}" if include_confidence else ""
+        return f"[AGENT: {alias}] RECOMMENDATION: {recommendation.recommendation}{confidence_line}\nMOTIVATION: {recommendation.motivation}"
+
+    def _format_recommendation_dict(self,
+                                    recommendations: list[tuple["Agent", Recommendation]],
+                                    *,
+                                    include_confidence: bool) -> dict[str, str]:
+        aliases = {agent.id: f"Agent{i}" for i, (agent, _) in enumerate(recommendations, 1)}
+        return {agent.id: self._format_recommendation_block(agent,
+                                                            rec,
+                                                            alias=aliases[agent.id],
+                                                            include_confidence=include_confidence)
+                for agent, rec in recommendations}
+
 
     def recommend(self, query: str) -> Recommendation:
         """
@@ -66,7 +99,10 @@ class Agent:
         """
         messages = [{"role": "system", "content": self.system_prompt}, {"role": "user", "content": query}]
         while True:
-            response = self.client.responses.parse(model=self.model, input=messages, tools=self._tools, text_format=Recommendation) # type: ignore
+            request = {"model": self.model, "input": messages, "text_format": Recommendation}
+            if self._tools:
+                request["tools"] = self._tools
+            response = self.client.responses.parse(**request) # type: ignore
             if response.output_parsed is not None:
                 return response.output_parsed
             tool_calls = [item for item in response.output if item.type == "function_call"]
@@ -78,21 +114,32 @@ class Agent:
                                  "output": json.dumps(result)})
 
 
-    def synthesize(self, question: str, recommendations: list[tuple["Agent", Recommendation]]) -> Recommendation:
+    def synthesize(self,
+                   question: str,
+                   recommendations: list[tuple["Agent", Recommendation]],
+                   *,
+                   include_confidence: bool = False,
+                   options_text: str = "") -> Recommendation:
         """
         Synthesize all worker recommendations into a structured final Recommendation (oracle role).
 
         :param question: The original question posed to the worker agents.
         :param recommendations: List of (agent, recommendation) pairs from all workers.
         """
-        formatted_recommendations = "\n\n".join(f"[AGENT: {agent.id}] RECOMMENDATION: {rec.recommendation}\nMOTIVATION: {rec.motivation}" for agent, rec in recommendations)
-        messages = [{"role": "system", "content": self.system_prompt.format(question=question)},
+        formatted_recommendations = self._format_recommendations(recommendations, include_confidence=include_confidence)
+        messages = [{"role": "system", "content": self.system_prompt.format(question=question, options_text=options_text)},
                     {"role": "user", "content": formatted_recommendations}]
         response = self.client.responses.parse(model=self.model, input=messages, text_format=Recommendation) # type: ignore
         return response.output_parsed # type: ignore
 
 
-    def synthesize_with_attribution(self, question: str, recommendations: list[tuple["Agent", Recommendation]], options: list[str] | None = None) -> tuple[Recommendation, dict[str, float]]:
+    def synthesize_with_attribution(self,
+                                    question: str,
+                                    recommendations: list[tuple["Agent", Recommendation]],
+                                    *,
+                                    include_confidence: bool = False,
+                                    options: list[str] | None = None,
+                                    options_text: str = "") -> tuple[Recommendation, dict[str, float]]:
         """
         Run llmSHAP attribution then produce a structured final Recommendation (oracle role).
         The question is embedded in the oracle system prompt so agent blocks are the sole attribution units.
@@ -101,19 +148,27 @@ class Agent:
 
         :param question: The original question posed to the worker agents.
         :param recommendations: List of (agent, recommendation) pairs from all workers.
-        :param options: Valid recommendation option strings for label extraction in the value function.
-                        When provided, uses LabelWeightedSimilarity; otherwise falls back to TF-IDF.
+        :param options: Valid recommendation option strings for structured recommendation matching in the value function.
+                        When provided, uses LabelWeightedSimilarity; otherwise falls back to embedding similarity.
         """
-        from llmSHAP import DataHandler, BasicPromptCodec, ShapleyAttribution
+        from llmSHAP import DataHandler, ShapleyAttribution, EmbeddingCosineSimilarity
         from llmSHAP.llm import OpenAIInterface
-        from formallymad.value_function import LabelWeightedSimilarity
+        from formallymad.utils import LabelWeightedSimilarity, RecommendationPromptCodec
 
         agent_ids = [agent.id for agent, _ in recommendations]
-        handler = DataHandler({agent.id: f"AGENT: {agent.id}\nRECOMENDATION: {rec.recommendation}.\nMOTIVATION: {rec.motivation}" for agent, rec in recommendations})
-        codec = BasicPromptCodec(system=self.system_prompt.format(question=question))
-        llm_interface = OpenAIInterface(model_name=self.model)
-        # value_function = LabelWeightedSimilarity(options, label_weight=0.8) if options is not None else None
-        # result = ShapleyAttribution(model=llm_interface, data_handler=handler, prompt_codec=codec, value_function=value_function, use_cache=True, num_threads=len(recommendations)*5, verbose=False, logging=True).attribution()
-        result = ShapleyAttribution(model=llm_interface, data_handler=handler, prompt_codec=codec, use_cache=True, num_threads=len(recommendations)*5, verbose=False).attribution()
+        handler = DataHandler(self._format_recommendation_dict(recommendations, include_confidence=include_confidence))
+        codec = RecommendationPromptCodec(system=self.system_prompt.format(question=question, options_text=options_text))
+        llm_interface = OpenAIInterface(model_name=self.model, text_format=Recommendation)
+        value_function = LabelWeightedSimilarity(options, label_weight=0.8) if options else EmbeddingCosineSimilarity()
+        result = ShapleyAttribution(model=llm_interface,
+                                    data_handler=handler,
+                                    prompt_codec=codec,
+                                    use_cache=True,
+                                    value_function=value_function,
+                                    num_threads=len(recommendations)*5,
+                                    verbose=False).attribution()
         attribution_scores = {agent_id: result.attribution[agent_id]["score"] for agent_id in agent_ids}
-        return self.synthesize(question, recommendations), attribution_scores
+        return self.synthesize(question,
+                               recommendations,
+                               include_confidence=include_confidence,
+                               options_text=options_text), attribution_scores
