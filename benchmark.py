@@ -94,64 +94,66 @@ def _oracle_qbaf(oracle: Agent, sample_question: str, recommendations: list[tupl
     return winner
 
 
-def run_benchmark(num_samples: int) -> None:
+def run_benchmark(num_samples: int, runs: int = 1) -> None:
     oracle = Agent(id="oracle", system_prompt=PROMPTS.ORACLE_PROMPT, model="gpt-4o-mini", max_output_tokens=MAX_OUTPUT_TOKENS, temperature=TEMPERATURE)
     samples = DATASET.load()[:num_samples]
-    fieldnames = ["sample_id", "ground_truth", "majority_vote", "oracle", "weighted_vote", "debate", "oracle_qbaf",
+    fieldnames = ["run", "sample_id", "ground_truth", "majority_vote", "oracle", "weighted_vote", "debate", "oracle_qbaf",
                   "majority_correct", "oracle_correct", "weighted_vote_correct", "debate_correct", "oracle_qbaf_correct"]
     results = []
     output_path = "benchmark_results.csv"
     with open(output_path, "w", newline="") as csv_file:
         writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
         writer.writeheader()
-        for i, sample in enumerate(samples):
-            print(f"[{i + 1}/{len(samples)}]")
-            options, options_text, query = _build_query(sample)
+        for run in range(runs):
+            for i, sample in enumerate(samples):
+                print(f"[run {run + 1}/{runs}, sample {i + 1}/{len(samples)}]")
+                options, options_text, query = _build_query(sample)
 
-            with ThreadPoolExecutor(max_workers=len(WORKERS)) as pool:
-                futures = [(agent, pool.submit(agent.recommend, query)) for agent in WORKERS]
-                recommendations = [(agent, future.result()) for agent, future in futures]
+                with ThreadPoolExecutor(max_workers=len(WORKERS)) as pool:
+                    futures = [(agent, pool.submit(agent.recommend, query)) for agent in WORKERS]
+                    recommendations = [(agent, future.result()) for agent, future in futures]
 
-            agent_recommendations = [(agent, normalize_recommendation_label(rec.recommendation_label, options), rec.motivation) for agent, rec in recommendations]
+                agent_recommendations = [(agent, normalize_recommendation_label(rec.recommendation_label, options), rec.motivation) for agent, rec in recommendations]
 
-            oracle_answer = normalize_recommendation_label(oracle.synthesize(sample.question,
-                                                                             recommendations,
-                                                                             include_confidence=ORACLE_INCLUDE_CONFIDENCE,
-                                                                             options_text=options_text).recommendation_label, options)
-            weighted_vote_answer = _oracle_weighted_vote(oracle, sample.question, recommendations, options, options_text)
-            debate_answer = normalize_recommendation_label(_run_debate(oracle, sample.question, recommendations, options_text).recommendation_label, options)
-            sample_id = getattr(sample, "id", i)
-            oracle_qbaf_answer = _oracle_qbaf(oracle,
-                                              sample.question,
-                                              recommendations,
-                                              options,
-                                              options_text,
-                                              f"plots/oracle_qbaf_{sample_id}.png" if PLOT_ORACLE_QBAF else None)
-            majority_answer = _majority_vote(agent_recommendations)
+                oracle_answer = normalize_recommendation_label(oracle.synthesize(sample.question,
+                                                                                 recommendations,
+                                                                                 include_confidence=ORACLE_INCLUDE_CONFIDENCE,
+                                                                                 options_text=options_text).recommendation_label, options)
+                weighted_vote_answer = _oracle_weighted_vote(oracle, sample.question, recommendations, options, options_text)
+                debate_answer = normalize_recommendation_label(_run_debate(oracle, sample.question, recommendations, options_text).recommendation_label, options)
+                sample_id = getattr(sample, "id", i)
+                oracle_qbaf_answer = _oracle_qbaf(oracle,
+                                                  sample.question,
+                                                  recommendations,
+                                                  options,
+                                                  options_text,
+                                                  f"plots/oracle_qbaf_{sample_id}.png" if PLOT_ORACLE_QBAF else None)
+                majority_answer = _majority_vote(agent_recommendations)
 
-            row = {"sample_id": sample_id,
-                   "ground_truth": sample.answer_idx,
-                   "majority_vote": majority_answer,
-                   "oracle": oracle_answer,
-                   "weighted_vote": weighted_vote_answer,
-                   "debate": debate_answer,
-                   "oracle_qbaf": oracle_qbaf_answer,
-                   "majority_correct": majority_answer == sample.answer_idx,
-                   "oracle_correct": oracle_answer == sample.answer_idx,
-                   "weighted_vote_correct": weighted_vote_answer == sample.answer_idx,
-                   "debate_correct": debate_answer == sample.answer_idx,
-                   "oracle_qbaf_correct": oracle_qbaf_answer == sample.answer_idx}
-            writer.writerow(row)
-            csv_file.flush()
-            results.append(row)
-            accuracy = lambda key: sum(result[key] for result in results) / len(results)
-            print(f"Oracle QBAF:   {accuracy('oracle_qbaf_correct'):.1%}")
-            print(f"Weighted vote: {accuracy('weighted_vote_correct'):.1%}")
-            print(f"Debate:        {accuracy('debate_correct'):.1%}")
-            print(f"Oracle:        {accuracy('oracle_correct'):.1%}")
-            print(f"Majority:      {accuracy('majority_correct'):.1%}")
+                row = {"run": run + 1,
+                       "sample_id": sample_id,
+                       "ground_truth": sample.answer_idx,
+                       "majority_vote": majority_answer,
+                       "oracle": oracle_answer,
+                       "weighted_vote": weighted_vote_answer,
+                       "debate": debate_answer,
+                       "oracle_qbaf": oracle_qbaf_answer,
+                       "majority_correct": majority_answer == sample.answer_idx,
+                       "oracle_correct": oracle_answer == sample.answer_idx,
+                       "weighted_vote_correct": weighted_vote_answer == sample.answer_idx,
+                       "debate_correct": debate_answer == sample.answer_idx,
+                       "oracle_qbaf_correct": oracle_qbaf_answer == sample.answer_idx}
+                writer.writerow(row)
+                csv_file.flush()
+                results.append(row)
+                accuracy = lambda key: sum(result[key] for result in results) / len(results)
+                print(f"Oracle QBAF:   {accuracy('oracle_qbaf_correct'):.1%}")
+                print(f"Weighted vote: {accuracy('weighted_vote_correct'):.1%}")
+                print(f"Debate:        {accuracy('debate_correct'):.1%}")
+                print(f"Oracle:        {accuracy('oracle_correct'):.1%}")
+                print(f"Majority:      {accuracy('majority_correct'):.1%}")
 
 
 if __name__ == "__main__":
     # main()
-    run_benchmark(num_samples=50)
+    run_benchmark(num_samples=50, runs=5)
