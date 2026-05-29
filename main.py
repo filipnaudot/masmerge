@@ -2,8 +2,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 from formallymad.agent import Agent
 from formallymad.prompts import ORACLE_PROMPT
-from formallymad.qbaf import QBAFResolver
+from formallymad.qbaf import resolve_oracle_qbaf
 from formallymad.ui import FormallyMADUI
+from formallymad.utils import normalize_recommendation_label
 
 
 def main() -> None:
@@ -20,7 +21,6 @@ def main() -> None:
     ]
 
     oracle = Agent(id="oracle", system_prompt=ORACLE_PROMPT, model="gpt-4o-mini")
-    qbaf = QBAFResolver(workers, monte_carlo_permutations=10, semantics_aware=True, visualize=True)
 
     while True:
         try:
@@ -33,14 +33,15 @@ def main() -> None:
                 futures = [(agent, pool.submit(agent.recommend, query)) for agent in workers]
                 recommendations = [(agent, future.result()) for agent, future in futures]
 
-        winner, _ = qbaf.resolve([(a, rec.recommendation, rec.motivation) for a, rec in recommendations])
-        ui.show_proposals((a.id, rec.recommendation, rec.motivation) for a, rec in recommendations)
-        ui.show_agent_metrics(qbaf.last_agent_stats)
-        ui.show_result("QBAF winner", winner)
+        options = list(dict.fromkeys(rec.recommendation_label for _, rec in recommendations))
+        options_text = "\n".join(options)
+        winner, _ = resolve_oracle_qbaf(oracle.build_qbaf(query, recommendations, options_text=options_text), options)
+        ui.show_proposals((a.id, normalize_recommendation_label(rec.recommendation_label, options), rec.motivation, rec.confidence) for a, rec in recommendations)
+        ui.show_result("Oracle QBAF winner", winner)
 
         with ui.loading("Oracle is synthesizing..."):
             final = oracle.synthesize(query, recommendations)
-        ui.show_assistant(final.recommendation, final.motivation)
+        ui.show_assistant(final.recommendation_label, final.motivation)
 
 
 if __name__ == "__main__":

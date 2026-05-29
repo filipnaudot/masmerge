@@ -5,14 +5,15 @@ from openai import OpenAI
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
-from formallymad.prompts import RECOMMENDER_PROMPT
+from formallymad.prompts import DEBATE_PROMPT, ORACLE_QBAF_PROMPT, RECOMMENDER_PROMPT
 from formallymad.tools import TOOL_REGISTRY
 
 load_dotenv()
 
 
 class Recommendation(BaseModel):
-    recommendation: str
+    recommendation_label: str
+    recommendation_text: str
     motivation: str
     confidence: int = Field(ge=1, le=100)
 
@@ -26,10 +27,14 @@ class Agent:
                  model: str = "gpt-5",
                  api_key: str | None = None,
                  strength: float = 0.5,
+                 max_output_tokens: int = 512,
+                 temperature: float | None = None,
                  tools: bool = False) -> None:
         self._id = id
         self.strength = strength
         self.model = model
+        self.max_output_tokens = max_output_tokens
+        self.temperature = temperature
         self.tools = tools
         self.client = OpenAI(api_key=api_key or os.environ["OPENAI_API_KEY"], max_retries=10)
         self.system_prompt = ((f"YOUR ROLE: {role}\n\n" if role else "")
@@ -76,7 +81,7 @@ class Agent:
                                      alias: str,
                                      include_confidence: bool) -> str:
         confidence_line = f"\nCONFIDENCE: {recommendation.confidence}" if include_confidence else ""
-        return f"[AGENT: {alias}] RECOMMENDATION: {recommendation.recommendation}{confidence_line}\nMOTIVATION: {recommendation.motivation}"
+        return f"[AGENT: {alias}] LABEL: {recommendation.recommendation_label}\nTEXT: {recommendation.recommendation_text}{confidence_line}\nMOTIVATION: {recommendation.motivation}"
 
     def _format_recommendation_dict(self,
                                     recommendations: list[tuple["Agent", Recommendation]],
@@ -99,7 +104,9 @@ class Agent:
         """
         messages = [{"role": "system", "content": self.system_prompt}, {"role": "user", "content": query}]
         while True:
-            request = {"model": self.model, "input": messages, "text_format": Recommendation}
+            request = {"model": self.model, "input": messages, "text_format": Recommendation, "max_output_tokens": self.max_output_tokens}
+            if self.temperature is not None:
+                request["temperature"] = self.temperature
             if self._tools:
                 request["tools"] = self._tools
             response = self.client.responses.parse(**request) # type: ignore
@@ -129,8 +136,70 @@ class Agent:
         formatted_recommendations = self._format_recommendations(recommendations, include_confidence=include_confidence)
         messages = [{"role": "system", "content": self.system_prompt.format(question=question, options_text=options_text)},
                     {"role": "user", "content": formatted_recommendations}]
-        response = self.client.responses.parse(model=self.model, input=messages, text_format=Recommendation) # type: ignore
+        request = {"model": self.model, "input": messages, "text_format": Recommendation, "max_output_tokens": self.max_output_tokens}
+        if self.temperature is not None:
+            request["temperature"] = self.temperature
+        response = self.client.responses.parse(**request) # type: ignore
         return response.output_parsed # type: ignore
+
+
+    def debate(self,
+               question: str,
+               recommendations: list[tuple["Agent", Recommendation]],
+               *,
+               include_confidence: bool = False,
+               options_text: str = "") -> Recommendation:
+        formatted_recommendations = self._format_recommendations(recommendations, include_confidence=include_confidence)
+        messages = [{"role": "system", "content": self.system_prompt + DEBATE_PROMPT.format(question=question, options_text=options_text)},
+                    {"role": "user", "content": formatted_recommendations}]
+        request = {"model": self.model, "input": messages, "text_format": Recommendation, "max_output_tokens": self.max_output_tokens}
+        if self.temperature is not None:
+            request["temperature"] = self.temperature
+        response = self.client.responses.parse(**request) # type: ignore
+        return response.output_parsed # type: ignore
+
+
+    def build_qbaf(self,
+                   question: str,
+                   recommendations: list[tuple["Agent", Recommendation]],
+                   *,
+                   include_confidence: bool = False,
+                   options_text: str = ""):
+        from formallymad.qbaf import OracleQBAF
+        formatted_recommendations = self._format_recommendations(recommendations, include_confidence=include_confidence)
+        messages = [{"role": "system", "content": ORACLE_QBAF_PROMPT.format(question=question, options_text=options_text)},
+                    {"role": "user", "content": formatted_recommendations}]
+        request = {"model": self.model, "input": messages, "text_format": OracleQBAF, "max_output_tokens": self.max_output_tokens}
+        if self.temperature is not None:
+            request["temperature"] = self.temperature
+        response = self.client.responses.parse(**request) # type: ignore
+        return response.output_parsed # type: ignore
+
+
+    def attribution_scores(self,
+                           question: str,
+                           recommendations: list[tuple["Agent", Recommendation]],
+                           *,
+                           include_confidence: bool = False,
+                           options: list[str] | None = None,
+                           options_text: str = "") -> dict[str, float]:
+        from llmSHAP import DataHandler, ShapleyAttribution, EmbeddingCosineSimilarity
+        from llmSHAP.llm import OpenAIInterface
+        from formallymad.utils import LabelWeightedSimilarity, RecommendationPromptCodec
+
+        agent_ids = [agent.id for agent, _ in recommendations]
+        handler = DataHandler(self._format_recommendation_dict(recommendations, include_confidence=include_confidence))
+        codec = RecommendationPromptCodec(system=self.system_prompt.format(question=question, options_text=options_text), labels=options, options_text=options_text)
+        llm_interface = OpenAIInterface(model_name=self.model, text_format=Recommendation, max_tokens=self.max_output_tokens, temperature=self.temperature)
+        value_function = LabelWeightedSimilarity(options, label_weight=0.8) if options else EmbeddingCosineSimilarity()
+        result = ShapleyAttribution(model=llm_interface,
+                                    data_handler=handler,
+                                    prompt_codec=codec,
+                                    use_cache=True,
+                                    value_function=value_function,
+                                    num_threads=len(recommendations)*5,
+                                    verbose=False).attribution()
+        return {agent_id: result.attribution[agent_id]["score"] for agent_id in agent_ids}
 
 
     def synthesize_with_attribution(self,
@@ -140,35 +209,5 @@ class Agent:
                                     include_confidence: bool = False,
                                     options: list[str] | None = None,
                                     options_text: str = "") -> tuple[Recommendation, dict[str, float]]:
-        """
-        Run llmSHAP attribution then produce a structured final Recommendation (oracle role).
-        The question is embedded in the oracle system prompt so agent blocks are the sole attribution units.
-        The structured final answer is obtained via a separate synthesize() call.
-        Uses self.model for all LLM calls.
-
-        :param question: The original question posed to the worker agents.
-        :param recommendations: List of (agent, recommendation) pairs from all workers.
-        :param options: Valid recommendation option strings for structured recommendation matching in the value function.
-                        When provided, uses LabelWeightedSimilarity; otherwise falls back to embedding similarity.
-        """
-        from llmSHAP import DataHandler, ShapleyAttribution, EmbeddingCosineSimilarity
-        from llmSHAP.llm import OpenAIInterface
-        from formallymad.utils import LabelWeightedSimilarity, RecommendationPromptCodec
-
-        agent_ids = [agent.id for agent, _ in recommendations]
-        handler = DataHandler(self._format_recommendation_dict(recommendations, include_confidence=include_confidence))
-        codec = RecommendationPromptCodec(system=self.system_prompt.format(question=question, options_text=options_text))
-        llm_interface = OpenAIInterface(model_name=self.model, text_format=Recommendation)
-        value_function = LabelWeightedSimilarity(options, label_weight=0.8) if options else EmbeddingCosineSimilarity()
-        result = ShapleyAttribution(model=llm_interface,
-                                    data_handler=handler,
-                                    prompt_codec=codec,
-                                    use_cache=True,
-                                    value_function=value_function,
-                                    num_threads=len(recommendations)*5,
-                                    verbose=False).attribution()
-        attribution_scores = {agent_id: result.attribution[agent_id]["score"] for agent_id in agent_ids}
-        return self.synthesize(question,
-                               recommendations,
-                               include_confidence=include_confidence,
-                               options_text=options_text), attribution_scores
+        attribution_scores = self.attribution_scores(question, recommendations, include_confidence=include_confidence, options=options, options_text=options_text)
+        return self.synthesize(question, recommendations, include_confidence=include_confidence, options_text=options_text), attribution_scores
