@@ -1,13 +1,33 @@
 # MASMerge - Multi-Agent System Evidence Merging
 
+Workers answer the same question independently using their assigned company, customer, calendar, or Slack context. Their instructions and models are defined in `src/masmerge/agents/worker_agents.yaml`.
+
+Each structured recommendation contains an answer label, its exact option text, a motivation, and an integer confidence from 1 to 100. Majority voting counts labels. Confidence-weighted voting sums raw confidence scores by label. Both resolve ties in answer-option order, and neither makes another model call.
+
+With dependencies available and `OPENAI_API_KEY` configured, run this from the repository root to evaluate one question.
+
+```bash
+PYTHONPATH=src python -m masmerge.runner --limit 1 --output results/workers.jsonl
+```
+
+Use `--runs` for repeated independent worker passes, `--max-workers` to limit parallel calls, `--data` for another dataset directory, and `--workers` for another worker YAML file. Output files must be new to avoid overwriting collected responses.
+
+The JSONL output saves each question, its answer options and scoring label, all worker recommendations, worker identifiers and sources, model names, latency, available model costs, and both voting outcomes. Ground truth is used only for scoring and is never sent to workers. New agent instances are created for each question and run, so conversation history cannot leak between tasks. Other aggregation methods and the experiment YAML runner remain to be implemented.
+
+Run the offline tests without provider credentials.
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
+
 ## Implementation checklist
 
-The repository currently contains the package scaffold and datasets. The approaches below remain to be implemented.
+Checked items are implemented and covered by offline tests. Live model evaluation remains pending.
 
 ### Aggregation approaches
 
-- [ ] Majority voting that selects the label supported by the most agents.
-- [ ] Confidence-weighted voting that sums raw self-reported confidence scores for each label, reusing the initial responses without additional model calls.
+- [x] Majority voting that selects the label supported by the most agents.
+- [x] Confidence-weighted voting that sums raw self-reported confidence scores for each label, reusing the initial responses without additional model calls.
 - [ ] Direct judge synthesis using all initial recommendation fields.
 - [ ] One round of parallel debate followed by judge synthesis. Each agent retains its local source context and reads every initial recommendation before revising.
 - [ ] Attribution-weighted voting using coalition-based influence scores, with score normalization and the value function documented.
@@ -26,7 +46,8 @@ The repository currently contains the package scaffold and datasets. The approac
 
 ### Evaluation support
 
-- [ ] Generate and save initial recommendations once per task and run, then reuse them across applicable methods and controls.
+- [x] Generate and save initial recommendations once per task and run, then reuse them for majority and confidence-weighted voting.
+- [ ] Reuse saved recommendations across the remaining methods and controls.
 - [ ] Expand task coverage and annotate the source records needed for each answer, which agents can access them, and whether each local context is sufficient.
 - [ ] Support shared, concentrated, complementary, duplicated, and conflicting evidence conditions with explicit ground truth and source precedence rules.
 - [ ] Record initial responses, revisions, final answers, and wrong-to-correct and correct-to-wrong transitions.
