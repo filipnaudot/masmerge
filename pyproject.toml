@@ -1,25 +1,16 @@
 [project]
-name = "formallymad"
+name = "masmerge"
 version = "0.1.0"
-description = "Autonomous coding using the Formally MAD framework."
+description = "MASMerge code"
 readme = "README.md"
 requires-python = ">=3.10"
 
 dependencies = [
-    "openai>=1.0.0",
-    "python-dotenv>=1.0.0",
-    "pydantic>=2.0.0",
-    "rich>=13.0.0",
-    "qbaf-py @ git+https://github.com/TimKam/Quantitative-Bipolar-Argumentation.git",
+    "autom8 @ git+https://github.com/beakta/autom8.git",
     "llmshap[all]",
 ]
 
 [project.optional-dependencies]
-visualize = [
-    "qbaf-py[Visualizer] @ git+https://github.com/TimKam/Quantitative-Bipolar-Argumentation.git",
-    "matplotlib",
-]
-
 test = [
     "pytest>=8.0.0",
 ]
